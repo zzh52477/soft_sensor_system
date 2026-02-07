@@ -3,6 +3,8 @@ from flask_cors import CORS
 import os
 import io
 import traceback
+import threading
+import time
 from core.preprocessor import DataEngine
 from core.model_engine import ModelEngine
 
@@ -12,6 +14,15 @@ CORS(app)
 # 初始化引擎
 data_engine = DataEngine()
 model_engine = ModelEngine()
+
+# 状态追踪
+training_status = {
+    "status": "idle", # 正在进行 (training), 完成 (finished), 错误 (error)
+    "progress": 0,
+    "current_step": "",
+    "result": None,
+    "error": None
+}
 
 UPLOAD_FOLDER = 'uploads'
 MODEL_FOLDER = 'models'
@@ -58,7 +69,7 @@ def process():
         df_result = data_engine.execute_preprocess(target_column=target_col, config=cfg)
 
         # 限制返回的数据量，避免前端卡顿
-        plot_processed = df_result.select_dtypes(include=['number']).head(2000).to_dict(orient='records')
+        plot_processed = df_result.select_dtypes(include=['number']).head(10000).to_dict(orient='records')
 
         return jsonify({
             "status": "success",
@@ -151,33 +162,63 @@ def prepare_training_data():
 
 @app.route('/models/train', methods=['POST'])
 def train_model():
-    """训练模型，支持GPU加速"""
-    try:
-        params = request.json
-        model_name = params.get('model_name')
-        model_type = params.get('model_type')
-        model_params = params.get('params', None)
-        auto_tune = params.get('auto_tune', False)
-        cv_folds = params.get('cv_folds', 5)
-        use_gpu = params.get('use_gpu', False)  # 新增GPU参数
+    """训练模型，异步执行"""
+    global training_status
+    if training_status["status"] == "training":
+        return jsonify({"error": "已有训练任务在进行中"}), 400
 
-        result = model_engine.train_model(
-            model_name,
-            model_type,
-            model_params,
-            auto_tune,
-            cv_folds,
-            use_gpu  # 传递GPU参数
-        )
+    params = request.json
+    model_name = params.get('model_name')
+    model_type = params.get('model_type')
+    model_params = params.get('params', None)
+    auto_tune = params.get('auto_tune', False)
+    cv_folds = params.get('cv_folds', 5)
+    use_gpu = params.get('use_gpu', False)
 
-        return jsonify({
-            "status": "success",
-            "result": result
-        })
-    except Exception as e:
-        error_msg = traceback.format_exc()
-        print(error_msg)
-        return jsonify({"error": str(e), "detail": error_msg}), 500
+    # 重置状态
+    training_status = {
+        "status": "training",
+        "progress": 0,
+        "current_step": "正在启动训练...",
+        "result": None,
+        "error": None
+    }
+
+    def train_task():
+        try:
+            def on_progress(p, s):
+                training_status["progress"] = p
+                training_status["current_step"] = s
+
+            res = model_engine.train_model(
+                model_name,
+                model_type,
+                model_params,
+                auto_tune,
+                cv_folds,
+                use_gpu,
+                progress_callback=on_progress
+            )
+            training_status["status"] = "finished"
+            training_status["progress"] = 100
+            training_status["current_step"] = "训练完成"
+            training_status["result"] = res
+        except Exception as e:
+            training_status["status"] = "error"
+            training_status["error"] = str(e)
+            training_status["current_step"] = "训练出错"
+            traceback.print_exc()
+
+    thread = threading.Thread(target=train_task)
+    thread.start()
+
+    return jsonify({"status": "started", "message": "训练已开始"})
+
+
+@app.route('/models/training_status', methods=['GET'])
+def get_training_status():
+    """获取训练状态进度"""
+    return jsonify(training_status)
 
 
 @app.route('/models/predict', methods=['POST'])

@@ -169,17 +169,23 @@ class ModelEngine:
 
         return model_class(**params)
 
-    def train_model(self, model_name, model_type, params=None, auto_tune=False, cv_folds=5, use_gpu=False):
+    def train_model(self, model_name, model_type, params=None, auto_tune=False, cv_folds=5, use_gpu=False, progress_callback=None):
         """训练模型"""
+        def report_progress(progress, step):
+            if progress_callback:
+                progress_callback(progress, step)
+
         if self.X_train is None:
             raise ValueError("请先准备训练数据")
 
+        report_progress(5, "初始化训练配置...")
         print(f"开始训练: {model_name} ({model_type})")
         if use_gpu:
             print("🚀 尝试启用GPU...")
 
         # 创建并训练模型
         if auto_tune and self.get_param_grid(model_type):
+            report_progress(10, f"开始自动调参 (GridSearch CV={cv_folds})...")
             base_model = self.create_model(model_type, {}, use_gpu)
             param_grid = self.get_param_grid(model_type)
 
@@ -193,17 +199,21 @@ class ModelEngine:
 
             model = grid_search.best_estimator_
             best_params = grid_search.best_params_
-            print(f"最佳参数: {best_params}")
+            report_progress(60, f"调参完成，最佳参数: {best_params}")
         else:
+            report_progress(20, "拟合模型中...")
             model = self.create_model(model_type, params, use_gpu)
             model.fit(self.X_train, self.y_train)
             best_params = params or self.get_model_default_params(model_type)
+            report_progress(70, "模型拟合完成")
 
         # 预测
+        report_progress(75, "执行预测评估...")
         y_train_pred = model.predict(self.X_train)
         y_test_pred = model.predict(self.X_test)
 
         # 评估指标
+        report_progress(80, "计算性能指标...")
         metrics = {
             'train': {
                 'mse': float(mean_squared_error(self.y_train, y_train_pred)),
@@ -220,6 +230,7 @@ class ModelEngine:
         }
 
         # 交叉验证
+        report_progress(85, f"执行交叉验证 (CV={cv_folds})...")
         cv_scores = cross_val_score(
             model, self.X_train, self.y_train,
             cv=cv_folds,
@@ -232,6 +243,7 @@ class ModelEngine:
         }
 
         # 保存
+        report_progress(95, "保存训练历史...")
         self.models[model_name] = model
         self.model_configs[model_name] = {
             'type': model_type,
